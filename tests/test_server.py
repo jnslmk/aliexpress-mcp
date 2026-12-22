@@ -76,3 +76,41 @@ def test_search_tool_still_returns_a_genuinely_empty_result(monkeypatch):
     # An empty result must now mean exactly one thing: the client found no hits.
     monkeypatch.setattr(server, "search", lambda **kwargs: {"returned": 0, "items": []})
     assert server.search_aliexpress(query="usb kabel") == {"returned": 0, "items": []}
+
+
+def test_concurrent_product_tools_return_busy_and_partial(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    identity_started = threading.Event()
+    release_identity = threading.Event()
+    monkeypatch.setattr(ac, "_gate", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(ac, "_PRODUCT_QUEUE_S", 0.02)
+    monkeypatch.setattr(ac, "_mtop_in_cooldown", lambda: True)
+
+    def identity(pid):
+        identity_started.set()
+        if not release_identity.wait(timeout=2):
+            raise RuntimeError("test did not release product page")
+        return {"title": "Public listing", "images": [], "url": f"https://www.aliexpress.com/item/{pid}.html"}
+
+    def search_failed(*args, **kwargs):
+        raise ac.AliExpressBudgetExceeded("price lookup timed out")
+
+    monkeypatch.setattr(ac, "_item_page_identity", identity)
+    monkeypatch.setattr(ac, "_search", search_failed)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(server.get_aliexpress_product, "1005006730849854")
+        try:
+            assert identity_started.wait(timeout=1)
+            with pytest.raises(ac.AliExpressError, match="busy"):
+                server.get_aliexpress_product("1005010653357601")
+        finally:
+            release_identity.set()
+        partial = active.result(timeout=1)
+
+    assert partial["title"] == "Public listing"
+    assert partial["partial"] is True
+    assert partial["price"] is None
+    assert partial["search_status"] == "unavailable"

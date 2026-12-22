@@ -216,27 +216,24 @@ def get_aliexpress_product(
     How complete the answer is depends on which source could serve it, so check
     the `source` and `partial` fields before describing it to the user:
 
-    * `source: "mtop"`, `partial: false` — the full record: title, selected-variant
+    * `source: "mtop"` or `"browser"`, `partial: false` — the full record: title, selected-variant
       price plus per-variant pricing, star rating and review count, orders sold,
       stock, the store (name, positive rating, country), shipping (origin,
       ship-to, delivery estimate), the SKU option axes (e.g. colour / size),
       specifications and all product images.
-    * `source: "ssr+search"`, `partial: true` — AliExpress is currently gating its
-      detail API behind an anti-bot challenge, so the record is composed from the
-      product page and search results: title, images, url, price, rating and
-      orders. Every field that could not be obtained is named in `unavailable`.
-      Occasionally even price/rating cannot be recovered; `price_note` explains
-      why and `search_status` distinguishes the two causes — `blocked` (AliExpress
-      is rate-limiting right now, so it is worth retrying later) from `not_found`
-      (the listing genuinely did not turn up in search). Say which one it was
-      rather than just "no price available".
+    * `source: "ssr+search"`, `partial: true` — title, images and URL from the
+      product page, plus price, rating and orders if search found the same ID.
+      Every missing field appears in `unavailable`. When price is unavailable,
+      `search_status` is `blocked` for an upstream refusal, `unavailable` for an
+      incomplete search, or `not_found` when search completed without a match.
+      See `price_note` for details.
 
     Prices are in the configured currency (EUR by default). A field listed in
     `unavailable` is unknown, **not** absent from the listing — do not tell the
     user a product has no variants, no reviews or no shipping options on that
     basis; say that detail could not be retrieved.
 
-    Total failures (unknown id format, delisted listing, blocked transports)
+    Total failures (invalid ID, busy service, delisted listing, blocked transports)
     are raised as tool errors — there is no success-shaped dict carrying an
     `error` field that could be mistaken for a retrieved record.
     """

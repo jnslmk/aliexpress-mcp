@@ -63,6 +63,9 @@ import random
 import re
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -161,14 +164,16 @@ _session_lock = threading.Lock()
 
 def _get_session() -> requests.Session:
     global _session
-    if _session is None:
-        with _session_lock:
-            if _session is None:
-                s = requests.Session(impersonate=IMPERSONATE)
-                s.headers.update(_BASE_HEADERS)
-                s.cookies.set("aep_usuc_f", USUC_COOKIE, domain=".aliexpress.com")
-                _session = s
-    return _session
+    existing = _session
+    if existing is not None:
+        return existing
+    with _session_lock:
+        if _session is None:
+            session = requests.Session(impersonate=IMPERSONATE)
+            session.headers.update(_BASE_HEADERS)
+            session.cookies.set("aep_usuc_f", USUC_COOKIE, domain=".aliexpress.com")
+            _session = session
+        return _session
 
 
 # Process-wide cap on concurrent AliExpress interactions. Chat agents fire
@@ -179,6 +184,40 @@ def _get_session() -> requests.Session:
 # queue here instead of hitting AliExpress at once.
 MAX_CONCURRENT = int(os.getenv("AE_MAX_CONCURRENT", "2"))
 _gate = threading.BoundedSemaphore(MAX_CONCURRENT)
+
+
+# Product calls reserve time for identity even if richer sources stall.
+_PRODUCT_QUEUE_S = 5.0
+_MTOP_BUDGET_S = 12.0
+_BROWSER_BUDGET_S = 8.0
+_IDENTITY_BUDGET_S = 12.0
+_PRICE_BUDGET_S = 8.0
+_stage_deadline: ContextVar[float | None] = ContextVar("product_stage_deadline", default=None)
+
+
+@contextmanager
+def _product_stage(seconds: float) -> Iterator[None]:
+    token = _stage_deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _stage_deadline.reset(token)
+
+
+def _request_timeout(default: float) -> float:
+    deadline = _stage_deadline.get()
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining < 0.001:
+        raise AliExpressBudgetExceeded("product lookup stage timed out")
+    return min(default, remaining)
+
+
+def _wait(delay: float) -> None:
+    if _request_timeout(delay) < delay:
+        raise AliExpressBudgetExceeded("product lookup stage has insufficient time for retry")
+    time.sleep(delay)
 
 
 # --------------------------------------------------------------------------- #
@@ -195,7 +234,7 @@ _BACKOFF_CAP_S = 30.0
 
 def _pace() -> None:
     """Jittered pause before a direct HTTP request (inter-request pacing)."""
-    time.sleep(random.uniform(*_REQUEST_GAP_S))
+    _wait(random.uniform(*_REQUEST_GAP_S))
 
 
 def _backoff_delay(attempt: int, retry_after: Optional[float] = None) -> float:
@@ -213,7 +252,7 @@ def _backoff_sleep(attempt: int, retry_after: Optional[float] = None) -> None:
     for minutes of waiting would blow the caller's timeout long before the
     wait paid off, and the cooldown logic owns the long-horizon case.
     """
-    time.sleep(_backoff_delay(attempt, retry_after))
+    _wait(_backoff_delay(attempt, retry_after))
 
 
 # --------------------------------------------------------------------------- #
@@ -419,7 +458,9 @@ def _search(
     session = _get_session()
     _pace()
     try:
-        resp = session.get(url, params=params, timeout=30)
+        resp = session.get(url, params=params, timeout=_request_timeout(30))
+    except AliExpressBudgetExceeded:
+        raise
     except Exception as exc:  # noqa: BLE001 - surface any transport error cleanly
         raise AliExpressError(f"search request failed: {exc}") from exc
 
@@ -435,23 +476,30 @@ def _search(
         # Retry-After), then let the browser transport try the same URL.
         blocked = f"HTTP {err.status}"
         retry_after = err.retry_after
-        log.warning("search page %s; backing off before the browser fallback", err)
     else:
         init_data = _extract_init_data(html)
         if init_data is None and ("_____tmd_____" in html or "punish" in html.lower()):
             blocked = "TMD challenge"
 
     browser_failure: Optional[str] = None
+    if blocked and _stage_deadline.get() is not None:
+        # Price enrichment is optional. Do not retry an upstream refusal through
+        # another transport or wait out Retry-After while holding the identity.
+        if blocked in {"HTTP 429", "TMD challenge"}:
+            raise AliExpressSearchBlocked(f"search blocked by AliExpress ({blocked})")
+        raise AliExpressError(f"search unavailable ({blocked})")
+
     if blocked:
+        log.warning("search page returned %s; backing off before browser fallback", blocked)
         # The plain HTTP call was anti-bot gated, same as product detail's
         # MTop path — fall back to a real browser loading the very same URL.
         full_url = f"{url}?{urlencode(params)}" if params else url
         _backoff_sleep(1, retry_after)
         try:
             browser_html = browser.fetch_search_html(full_url)
-        except browser.BrowserBlocked as exc:
-            browser_failure = f"BrowserBlocked: {exc}"
-            log.warning("browser search fallback was also blocked: %s", exc)
+        except (browser.BrowserBlocked, browser.BrowserUnavailable) as exc:
+            browser_failure = f"{type(exc).__name__}: {exc}"
+            log.warning("browser search fallback failed: %s", exc)
             browser_html = None
         if browser_html:
             init_data = _extract_init_data(browser_html)
@@ -461,6 +509,10 @@ def _search(
             browser_failure = "returned no usable HTML"
 
     if not init_data:
+        if blocked.startswith("HTTP ") and blocked != "HTTP 429":
+            raise AliExpressError(
+                f"search unavailable ({blocked}); browser search transport failed: {browser_failure}."
+            )
         if blocked:
             raise AliExpressError(
                 f"blocked by AliExpress anti-bot ({blocked}); browser fallback "
@@ -509,6 +561,14 @@ class AliExpressError(RuntimeError):
 
 # Statuses worth retrying (with backoff) or escalating to a fallback transport;
 # anything else is a hard answer that must not be retried into more traffic.
+class AliExpressBudgetExceeded(AliExpressError):
+    """The remaining stage budget cannot accommodate more work."""
+
+
+class AliExpressSearchBlocked(AliExpressError):
+    """AliExpress refused the optional price search."""
+
+
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -574,7 +634,7 @@ def _mtop_get(api: str, version: str, data_dict: dict) -> dict:
         "data": data_str,
     }
     _pace()
-    resp = session.get(url, params=params, headers=_MTOP_HEADERS, timeout=15)
+    resp = session.get(url, params=params, headers=_MTOP_HEADERS, timeout=_request_timeout(15))
     if resp.status_code >= 400:
         # Before this check a 429/5xx body was fed to the JSON parser and came
         # back as a misleading PARSE_ERROR; now the status is classified and
@@ -610,13 +670,17 @@ def _bootstrap_token() -> None:
     even when nothing is wrong with tokens.
     """
     global _token, _token_time
-    with _token_lock:
+    if not _token_lock.acquire(timeout=_request_timeout(threading.TIMEOUT_MAX)):
+        raise AliExpressBudgetExceeded("timed out waiting for MTop token bootstrap")
+    try:
         if not _token_expired():
             return
         _token = ""
         _mtop_get(*_MTOP_TOKEN_MINTER, {})
         if not _token:
             log.warning("MTop token bootstrap did not yield an _m_h5_tk cookie")
+    finally:
+        _token_lock.release()
 
 
 def _ret_str(result: dict) -> str:
@@ -633,9 +697,13 @@ def _mtop_request(api: str, version: str, data_dict: dict) -> dict:
     ret = _ret_str(result)
 
     if "FAIL_SYS_TOKEN_EXPIRED" in ret or "FAIL_SYS_TOKEN_EXOIRED" in ret or "FAIL_SYS_TOKEN_EMPTY" in ret:
-        with _token_lock:
+        if not _token_lock.acquire(timeout=_request_timeout(threading.TIMEOUT_MAX)):
+            raise AliExpressBudgetExceeded("timed out waiting for MTop token refresh")
+        try:
             global _token
             _token = ""
+        finally:
+            _token_lock.release()
         _bootstrap_token()
         result = _mtop_get(api, version, data_dict)
 
@@ -768,8 +836,15 @@ def _extract_product(result: dict) -> Optional[dict]:
 
 def get_product(product: str) -> dict:
     """Fetch full product detail for a numeric id or AliExpress URL."""
-    with _gate:
-        return _get_product(product)
+    pid = extract_product_id(product)
+    if not pid:
+        raise AliExpressError(f"could not extract a product id from: {product!r}")
+    if not _gate.acquire(timeout=_PRODUCT_QUEUE_S):
+        raise AliExpressError("AliExpress service is busy; timed out waiting for a product lookup slot")
+    try:
+        return _get_product(pid)
+    finally:
+        _gate.release()
 
 
 def _mtop_in_cooldown() -> bool:
@@ -794,9 +869,9 @@ def _get_product_via_mtop(pid: str) -> tuple[Optional[dict], Optional[str]]:
       usable; ``reason`` says what happened, so a transport outage is not
       mistaken for anti-bot gating.
 
-    Raises only for a definitive *product-level* answer (not found). A
-    retryable HTTP status backs off (honoring ``Retry-After``) before the
-    next API is tried; a non-retryable one stops the MTop attempt at once.
+    A definitive product-level answer (not found), a refusal, or a response
+    with Retry-After stops the lookup. Other retryable
+    HTTP failures back off before another API is tried within the budget.
     """
     data = {
         "productId": pid,
@@ -813,6 +888,8 @@ def _get_product_via_mtop(pid: str) -> tuple[Optional[dict], Optional[str]]:
         except AliExpressHTTPError as exc:
             failure = f"{api} failed: {exc}"
             log.warning("MTop %s transport failure: %s", api, exc)
+            if exc.status in {403, 429} or exc.retry_after:
+                raise
             if not exc.retryable:
                 break
             # Back off only when another MTop API will actually be tried.
@@ -820,6 +897,8 @@ def _get_product_via_mtop(pid: str) -> tuple[Optional[dict], Optional[str]]:
             if attempt < len(_MTOP_APIS):
                 _backoff_sleep(attempt, exc.retry_after)
             continue
+        except AliExpressBudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001
             failure = f"{api} failed: {exc}"
             # WARNING, not debug: a transport outage and an anti-bot gate need
@@ -866,7 +945,7 @@ def _item_page_identity(pid: str) -> dict:
     _pace()
     url = f"https://www.aliexpress.com/item/{pid}.html"
     try:
-        resp = session.get(url, timeout=30)
+        resp = session.get(url, timeout=_request_timeout(30))
     except Exception as exc:  # noqa: BLE001
         raise AliExpressError(f"product page request failed: {exc}") from exc
 
@@ -911,11 +990,8 @@ def _item_page_identity(pid: str) -> dict:
 def _find_in_search(pid: str, title: str) -> tuple[Optional[dict], str]:
     """Locate this product among search results to recover its commercial data.
 
-    Returns ``(hit, status)`` where status is ``matched``, ``not_found`` or
-    ``blocked``. The distinction is not cosmetic: "we searched and this listing
-    was not in the results" and "we never got to search" need different fixes,
-    and collapsing them into one empty answer is how a transient block gets
-    misread as a parser regression.
+    Status is ``matched``, ``not_found``, ``blocked`` for upstream refusal,
+    or ``unavailable`` for an incomplete search.
 
     The full listing title is a poor query — AliExpress slugifies it into a very
     long URL and recall drops — so this tries a trimmed prefix first and only
@@ -932,11 +1008,15 @@ def _find_in_search(pid: str, title: str) -> tuple[Optional[dict], str]:
             # _search, never search: we already hold _gate and it is not
             # reentrant, so calling the public wrapper would deadlock.
             result = _search(query, limit=40)
-        except AliExpressError as exc:
-            # Logged at INFO, not debug: without it an operator sees a record
-            # missing its price and no reason anywhere for why.
-            log.info("product-detail fallback search was blocked (%r): %s", query, exc)
+        except AliExpressSearchBlocked as exc:
+            log.info("product-detail fallback search was blocked: %s", exc)
             return None, "blocked"
+        except AliExpressHTTPError as exc:
+            log.info("product-detail fallback search failed: %s", exc)
+            return None, "blocked" if exc.status in {403, 429} else "unavailable"
+        except AliExpressError as exc:
+            log.info("product-detail fallback search was unavailable: %s", exc)
+            return None, "unavailable"
         for item in result.get("items") or []:
             if item.get("id") == pid:
                 return item, "matched"
@@ -952,8 +1032,10 @@ def _get_product_via_ssr(pid: str, mtop_note: str) -> dict:
     Anything MTop alone could supply is reported as unavailable rather than
     silently omitted, so a caller cannot mistake a partial record for a full one.
     """
-    identity = _item_page_identity(pid)
-    hit, search_status = _find_in_search(pid, identity["title"])
+    with _product_stage(_IDENTITY_BUDGET_S):
+        identity = _item_page_identity(pid)
+    with _product_stage(_PRICE_BUDGET_S):
+        hit, search_status = _find_in_search(pid, identity["title"])
 
     record: dict[str, Any] = {
         "id": pid,
@@ -989,9 +1071,12 @@ def _get_product_via_ssr(pid: str, mtop_note: str) -> dict:
             record["price_note"] = (
                 "AliExpress is currently rate-limiting/anti-bot blocking the "
                 "search page, which is where this fallback reads price, rating "
-                "and orders — so those are unknown for now. This is transient: "
-                "the same lookup usually succeeds once the block lifts. Only "
+                "and orders — so those are unknown for now. Only "
                 "the product page's own title and images could be read."
+            )
+        elif search_status == "unavailable":
+            record["price_note"] = (
+                "Search could not complete, so price, rating and orders are unavailable."
             )
         else:
             record["price_note"] = (
@@ -1015,7 +1100,10 @@ def _get_product_via_browser(pid: str) -> Optional[dict]:
     Signing and token refresh stay with AliExpress; ``_extract_product`` handles
     the unchanged MTop schema.
     """
-    payload = browser.fetch_pdp_payload(pid)
+    if _stage_deadline.get() is None:
+        payload = browser.fetch_pdp_payload(pid)
+    else:
+        payload = browser.fetch_pdp_payload(pid, timeout=_request_timeout(_BROWSER_BUDGET_S))
     if not payload:
         return None
 
@@ -1041,45 +1129,52 @@ def _get_product(product: str) -> dict:
        automatically the day AliExpress ungates it.
     2. **Browser** — drives the page and requests JSON through its native SDK.
        Same full record; costs a page load, so it is not the first choice.
-    3. **SSR composite** — product page + search. Partial, and only a last
-       resort for when the browser is disabled or cannot run.
+    3. **SSR composite** — public product page plus optional price search.
+       Used after an MTop challenge or when rich details are unavailable.
     """
     pid = extract_product_id(product)
     if not pid:
         raise AliExpressError(f"could not extract a product id from: {product!r}")
 
     if _mtop_in_cooldown():
-        note = (
-            "MTop product detail was anti-bot gated recently, so it was skipped "
-            "for this call."
+        return _get_product_via_ssr(
+            pid, "MTop product detail was anti-bot gated recently, so it was skipped."
         )
-    else:
-        mtop_record, mtop_failure = _get_product_via_mtop(pid)
-        if mtop_record:
-            mtop_record["source"] = "mtop"
-            mtop_record["partial"] = False
-            return mtop_record
-        if mtop_failure is None:
-            note = (
-                "MTop product detail is anti-bot gated (FAIL_SYS_USER_VALIDATE / "
-                "RGV587)."
-            )
-        else:
-            note = f"MTop product detail was unavailable ({mtop_failure})."
-        # MTop just failed or got blocked; do not pile a browser page load on
-        # top of it without a pause.
-        _backoff_sleep(1)
+
+    try:
+        with _product_stage(_MTOP_BUDGET_S):
+            mtop_record, mtop_failure = _get_product_via_mtop(pid)
+    except AliExpressBudgetExceeded as exc:
+        mtop_record, mtop_failure = None, str(exc)
+    except AliExpressHTTPError as exc:
+        if exc.status in {403, 429}:
+            raise
+        return _get_product_via_ssr(pid, f"MTop product detail was unavailable ({exc}).")
+    if mtop_record:
+        mtop_record["source"] = "mtop"
+        mtop_record["partial"] = False
+        return mtop_record
+    if mtop_failure is None:
+        return _get_product_via_ssr(
+            pid, "MTop product detail is anti-bot gated (FAIL_SYS_USER_VALIDATE / RGV587)."
+        )
+
+    note = f"MTop product detail was unavailable ({mtop_failure})."
 
     browser_note = (
         " The browser transport could not retrieve it either, so the record "
         "below is composed from the product page and search results."
     )
     try:
-        browser_record = _get_product_via_browser(pid)
+        with _product_stage(_BROWSER_BUDGET_S):
+            _backoff_sleep(1)
+            browser_record = _get_product_via_browser(pid)
     except browser.BrowserBlocked as exc:
         log.warning("browser transport was blocked for %s: %s", pid, exc)
+        raise AliExpressError(f"Product page or detail API was blocked ({exc}).") from exc
+    except (AliExpressBudgetExceeded, browser.BrowserUnavailable) as exc:
         browser_record = None
-        browser_note = f" The browser transport was blocked as well ({exc})."
+        browser_note = f" The browser transport was unavailable ({exc})."
     if browser_record:
         browser_record["source"] = "browser"
         browser_record["partial"] = False
