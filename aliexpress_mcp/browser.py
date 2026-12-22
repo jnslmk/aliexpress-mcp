@@ -18,7 +18,7 @@ import socket
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
@@ -38,6 +38,7 @@ _PDP_API = "mtop.aliexpress.pdp.pc.query"
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ae-browser")
 _state: dict[str, Any] = {}
 _state_lock = threading.Lock()
+_pending: set[Future[Any]] = set()
 _shutting_down = threading.Event()
 
 
@@ -75,7 +76,7 @@ def _stop_service() -> None:
         process.wait()
 
 
-def _start() -> tuple[Any, Any]:
+def _start(lookup_deadline: float | None = None) -> tuple[Any, Any]:
     """Start loopback-only Obscura and connect ordinary Playwright over CDP."""
     try:
         from playwright.sync_api import sync_playwright
@@ -100,6 +101,8 @@ def _start() -> tuple[Any, Any]:
         _state["service"] = process
         endpoint = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 30
+        if lookup_deadline is not None:
+            deadline = min(deadline, lookup_deadline)
         opener = build_opener(ProxyHandler({}))
         while True:
             if _shutting_down.is_set():
@@ -108,7 +111,7 @@ def _start() -> tuple[Any, Any]:
                 raise BrowserUnavailable(f"Obscura exited during startup (status {process.returncode})")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise BrowserUnavailable("Obscura CDP startup exceeded 30 seconds")
+                raise BrowserUnavailable("Obscura CDP startup exceeded its time budget")
             try:
                 with opener.open(f"{endpoint}/json/version", timeout=min(1, remaining)) as response:
                     ready = bool(json.load(response).get("webSocketDebuggerUrl"))
@@ -182,7 +185,7 @@ def _usuc_cookie() -> str:
     return aliexpress_client.USUC_COOKIE
 
 
-def _ensure() -> Any:
+def _ensure(deadline: float | None = None) -> Any:
     """Lazily start Obscura; return the browser. Worker thread only."""
     if _shutting_down.is_set():
         raise BrowserUnavailable("Obscura is shutting down")
@@ -190,7 +193,7 @@ def _ensure() -> Any:
         if _state["browser"].is_connected() and _state["service"].poll() is None:
             return _state["browser"]
         _teardown()
-    pw, browser_obj = _start()
+    pw, browser_obj = _start(deadline)
     _state["pw"], _state["browser"] = pw, browser_obj
     log.info("browser transport started (Obscura stealth, loopback CDP)")
     return browser_obj
@@ -209,13 +212,17 @@ def _teardown() -> None:
             pass
 
 
-def _fetch(pid: str) -> Optional[dict]:
+def _fetch(pid: str, deadline: float | None = None) -> Optional[dict]:
     """Return successful native-SDK PDP JSON within one attempt's budget."""
     from aliexpress_mcp import aliexpress_client
 
-    ctx = _context(_ensure())
+    attempt_deadline = time.monotonic() + BROWSER_TIMEOUT_MS / 1000
+    deadline = attempt_deadline if deadline is None else min(deadline, attempt_deadline)
+    active_browser = _ensure(deadline)
+    if deadline <= time.monotonic():
+        raise BrowserUnavailable("browser startup outlasted the product lookup budget")
+    ctx = _context(active_browser)
     page = None
-    deadline = time.monotonic() + BROWSER_TIMEOUT_MS / 1000
     captured: dict[str, Any] = {}
 
     def on_response(resp: Any) -> None:
@@ -228,10 +235,14 @@ def _fetch(pid: str) -> Optional[dict]:
             captured["rate_limited"] = True
 
     try:
+        if time.monotonic() >= deadline:
+            raise BrowserUnavailable("browser setup outlasted the product lookup budget")
         page = ctx.new_page()
         page.on("response", on_response)
         lang = aliexpress_client.LOCALE.split("_")[0].lower()
         host = "www" if lang == "en" else lang
+        if time.monotonic() >= deadline:
+            raise BrowserUnavailable("browser setup outlasted the product lookup budget")
         response = page.goto(
             f"https://{host}.aliexpress.com/item/{pid}.html",
             wait_until="domcontentloaded",
@@ -296,7 +307,7 @@ def _retry_delay(attempt: int) -> float:
     return min(BROWSER_RETRY_DELAY_S * 2 ** (attempt - 1), 8.0) * random.uniform(0.5, 1.5)
 
 
-def _run_guarded(label: str, load: Any) -> Optional[Any]:
+def _run_guarded(label: str, load: Any, *, attempts: int | None = None) -> Optional[Any]:
     """Retry ``load()`` in a fresh context on failure. Worker thread only.
 
     AliExpress challenges a *proportion* of page loads rather than locking on:
@@ -308,8 +319,10 @@ def _run_guarded(label: str, load: Any) -> Optional[Any]:
     ``BrowserBlocked`` with the reason, so the caller can report the block
     instead of a generic "browser could not retrieve it".
     """
+    if attempts is None:
+        attempts = BROWSER_ATTEMPTS
     last_exc: Optional[Exception] = None
-    for attempt in range(1, BROWSER_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         if _shutting_down.is_set():
             return None
         try:
@@ -327,40 +340,48 @@ def _run_guarded(label: str, load: Any) -> Optional[Any]:
             if isinstance(exc, BrowserUnavailable):
                 log.warning("browser unavailable: %s", exc)
             _teardown()
-        if attempt < BROWSER_ATTEMPTS:
+            if isinstance(exc, BrowserUnavailable) and attempt == attempts:
+                raise
+        if attempt < attempts:
             time.sleep(_retry_delay(attempt))
     if last_exc is None:
-        log.info("%s gave up after %s attempts", label, BROWSER_ATTEMPTS)
+        log.info("%s gave up after %s attempts", label, attempts)
     return None
 
 
-def _future_result(future: Any, timeout: float) -> Optional[Any]:
-    """Collect a worker future, classifying a wall-clock timeout as a block.
-
-    ``_run_guarded``'s worst case (attempts × goto + poll + retry sleeps) can
-    outlast the wait budget here, and callers only catch ``BrowserBlocked`` —
-    a bare ``TimeoutError`` would escape every classified-error layer.
-    """
+def _future_result(future: Future[Any], timeout: float) -> Optional[Any]:
+    """Collect a worker result without treating a timeout as upstream refusal."""
     try:
         return future.result(timeout=timeout)
     except TimeoutError as exc:
-        raise BrowserBlocked(
-            "browser page load outlasted its wall-clock budget "
-            "(persistently slow or silently challenged page)"
-        ) from exc
+        future.cancel()
+        raise BrowserUnavailable("browser page load outlasted its wall-clock budget") from exc
 
 
-def fetch_pdp_payload(pid: str) -> Optional[dict]:
-    """Return the product's own ``pdp.pc.query`` JSON, or ``None``.
+def _submit(
+    label: str, load: Any, *, attempts: int | None = None, allow_queue: bool = False
+) -> Future[Any]:
+    global _pending
+    with _state_lock:
+        if _shutting_down.is_set():
+            raise BrowserUnavailable("browser worker is shutting down")
+        _pending = {future for future in _pending if not future.done()}
+        if _pending and not allow_queue:
+            raise BrowserUnavailable("browser worker is busy")
+        future = _executor.submit(_run_guarded, label, load, attempts=attempts)
+        _pending.add(future)
+        return future
 
-    Thread-safe entry point: hops onto the dedicated worker and serialises
-    callers behind it.
-    """
+
+def fetch_pdp_payload(pid: str, *, timeout: float | None = None) -> Optional[dict]:
+    """Return the product's own PDP JSON within the caller's budget."""
     if not BROWSER_ENABLED:
         return None
-    with _state_lock:
-        future = _executor.submit(_run_guarded, f"browser lookup for {pid}", lambda: _fetch(pid))
-    return _future_result(future, (BROWSER_TIMEOUT_MS / 1000.0) + 60)
+    if timeout is None:
+        timeout = BROWSER_TIMEOUT_MS / 1000
+    deadline = time.monotonic() + timeout
+    future = _submit(f"browser lookup for {pid}", lambda: _fetch(pid, deadline), attempts=1)
+    return _future_result(future, max(0, deadline - time.monotonic()))
 
 
 _TMD_MARKERS = ("_____tmd_____", "x5secdata")
@@ -406,13 +427,11 @@ def _fetch_search(url: str) -> Optional[str]:
 def fetch_search_html(url: str) -> Optional[str]:
     """Return the SSR search page's HTML via a real browser, or ``None``.
 
-    Thread-safe entry point: hops onto the dedicated worker and serialises
-    callers behind it.
+    Thread-safe entry point. Queueing counts toward the browser wait budget.
     """
     if not BROWSER_ENABLED:
         return None
-    with _state_lock:
-        future = _executor.submit(_run_guarded, f"browser search load for {url}", lambda: _fetch_search(url))
+    future = _submit("browser search load", lambda: _fetch_search(url), allow_queue=True)
     return _future_result(future, (BROWSER_TIMEOUT_MS / 1000.0) + 60)
 
 

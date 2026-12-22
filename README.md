@@ -59,8 +59,13 @@ fallback semantics.
 Each attempt uses a fresh context with the configured locale, timezone,
 viewport and shared `aep_usuc_f` market cookie. Routed `Accept-Language` headers
 also reach Obscura's stealth HTTP client. Navigation, request observation and
-SDK completion share one per-attempt deadline. Existing bounded attempts and
-backoff remain; clear punish pages and HTTP 429 stop immediately.
+SDK completion share one per-attempt deadline. Product lookups allow one
+browser attempt and skip it when MTop reports a challenge or is in cooldown.
+A product lookup can wait up to five seconds for a concurrency slot. Separate
+time limits for MTop, the browser, the product page and optional price search
+reserve time for a partial response. If price search is blocked or cannot
+finish, the response keeps the product page's title and images and reports
+which fields are unavailable.
 
 The Docker image verifies the official render-enabled stealth archive's SHA-256
 before installing both CLI and worker binaries (Linux amd64/arm64). The worker
@@ -93,9 +98,9 @@ vars (defaults in **bold**):
 | `AE_MAX_CONCURRENT` | **`2`** | Process-wide cap on concurrent requests to AliExpress (0.1.1+). Chat agents fire several tool calls in parallel; the excess queue instead of hitting AliExpress at once, which is what trips its anti-bot (x5sec / TMD). |
 | `AE_MTOP_COOLDOWN` | **`900`** | Seconds to stop attempting MTop product detail after it answers with an anti-bot challenge (0.2.0+). Without it every detail call burns four blocked round-trips before falling back. Set `0` to retry MTop on every call. |
 | `AE_BROWSER_ENABLED` | **`true`** | Browser transport for product detail (0.3.0+). Set `false` to run browser-less; detail then degrades to the partial `ssr+search` record. |
-| `AE_BROWSER_ATTEMPTS` | **`3`** | Attempts per lookup, each in a fresh context. AliExpress challenges a proportion of loads; a retry usually clears it. |
-| `AE_BROWSER_RETRY_DELAY_S` | **`1.5`** | Pause between attempts. Retrying instantly is what the anti-bot watches for. |
-| `AE_BROWSER_TIMEOUT_MS` | **`45000`** | Per-attempt navigation + SDK wall-clock budget; also sets Obscura's navigation deadline. |
+| `AE_BROWSER_ATTEMPTS` | **`3`** | Browser attempts for standalone search. Product detail uses one attempt. |
+| `AE_BROWSER_RETRY_DELAY_S` | **`1.5`** | Pause between standalone search browser attempts. |
+| `AE_BROWSER_TIMEOUT_MS` | **`45000`** | Per-attempt navigation and SDK limit, also used by Obscura. Product detail has a shorter browser budget. |
 | `AE_OBSCURA_BINARY` | **`/opt/obscura/obscura`** | Official render-enabled stealth CLI, alongside its `obscura-worker` binary. |
 | `AE_TIMEZONE` | **`Europe/Berlin`** | Timezone the browser context impersonates; tune it when targeting a non-German market. |
 | `AE_VIEWPORT_WIDTH` | **`1440`** | Browser viewport width. |
@@ -133,7 +138,7 @@ problem (there is no official API), but it means:
   some hosts AliExpress returns an anti-bot (`x5sec` / `RGV587` / TMD punish)
   response to *search*. Search tries the same cheap plain-HTTP call first and,
   on a TMD punish page, falls back to the browser transport loading the
-  identical search URL — the same trade AliExpress applies to product detail.
+  identical search URL. Product-detail price enrichment uses HTTP only.
   If the browser gets challenged too, or `AE_BROWSER_ENABLED=false`, the tool
   reports a block.
 - **A residential IP is not immunity — volume still trips the block.** While

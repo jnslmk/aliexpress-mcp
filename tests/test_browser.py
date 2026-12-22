@@ -82,17 +82,25 @@ def test_page_http_429_is_browser_blocked(monkeypatch, load):
         def close(self):
             pass
 
-    monkeypatch.setattr(browser, "_ensure", lambda: object())
+    monkeypatch.setattr(browser, "_ensure", lambda *_args: object())
     monkeypatch.setattr(browser, "_context", lambda _browser: Context())
     with pytest.raises(browser.BrowserBlocked, match="HTTP 429"):
         load("1005006730849854" if load is browser._fetch else "https://example.test/")
 
 
-def test_slow_page_wait_surfaces_as_browser_blocked():
+def test_slow_page_wait_reports_unavailable_and_cancels_queued_work():
     from concurrent.futures import Future
 
-    # A page that outlasts the wall-clock budget: the future never completes,
-    # so the wait would raise a bare TimeoutError — which callers cannot
-    # catch, unlike the BrowserBlocked they actually handle.
-    with pytest.raises(browser.BrowserBlocked, match="wall-clock budget"):
-        browser._future_result(Future(), timeout=0.05)
+    future = Future()
+    with pytest.raises(browser.BrowserUnavailable, match="wall-clock budget"):
+        browser._future_result(future, timeout=0.01)
+    assert future.cancelled()
+
+
+def test_product_browser_does_not_queue_behind_active_lookup(monkeypatch):
+    from concurrent.futures import Future
+
+    monkeypatch.setattr(browser, "_pending", {Future()})
+    monkeypatch.setattr(browser, "BROWSER_ENABLED", True)
+    with pytest.raises(browser.BrowserUnavailable, match="busy"):
+        browser.fetch_pdp_payload("1005006730849854")

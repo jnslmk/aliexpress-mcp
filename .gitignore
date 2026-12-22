@@ -10,3 +10,5 @@ build/
 sample_*.json
 pid.txt
 uv.lock
+
+.codex-tmp/

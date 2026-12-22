@@ -58,6 +58,7 @@ class FakeResponse:
     def __init__(self, text: str, status_code: int = 200) -> None:
         self.text = text
         self.status_code = status_code
+        self.headers: dict[str, str] = {}
 
 
 class FakeSession:
@@ -179,7 +180,7 @@ def test_find_in_search_retries_with_a_shorter_query(monkeypatch):
 def test_find_in_search_reports_blocked_separately_from_not_found(monkeypatch):
     """The two must stay distinguishable — they need different responses."""
     def blocked(query, limit):  # noqa: ANN001
-        raise ac.AliExpressError("blocked by AliExpress anti-bot (TMD challenge)")
+        raise ac.AliExpressSearchBlocked("blocked by AliExpress anti-bot (TMD challenge)")
 
     monkeypatch.setattr(ac, "_search", blocked)
     hit, status = ac._find_in_search(PID, "a title")
@@ -195,7 +196,7 @@ def test_find_in_search_stops_after_the_first_block(monkeypatch):
 
     def blocked(query, limit):  # noqa: ANN001
         calls.append(query)
-        raise ac.AliExpressError("blocked by AliExpress anti-bot (TMD challenge)")
+        raise ac.AliExpressSearchBlocked("blocked by AliExpress anti-bot (TMD challenge)")
 
     monkeypatch.setattr(ac, "_search", blocked)
     ac._find_in_search(PID, " ".join(f"w{i}" for i in range(20)))
@@ -266,14 +267,13 @@ def test_ssr_record_says_blocked_rather_than_not_found(item_page, monkeypatch):
     yield a cookie", which pointed at tokens when the endpoint was gated.
     """
     def blocked(query, limit):  # noqa: ANN001
-        raise ac.AliExpressError("blocked by AliExpress anti-bot (TMD challenge)")
+        raise ac.AliExpressSearchBlocked("blocked by AliExpress anti-bot (TMD challenge)")
 
     monkeypatch.setattr(ac, "_search", blocked)
     rec = ac._get_product_via_ssr(PID, "note")
 
     assert rec["search_status"] == "blocked"
     assert "blocking the search page" in rec["price_note"]
-    assert "transient" in rec["price_note"]
     assert "did not appear in the results" not in rec["price_note"]
 
 
@@ -299,9 +299,8 @@ def test_get_product_prefers_mtop_when_it_works(monkeypatch):
     assert rec["partial"] is False
 
 
-def test_get_product_uses_the_browser_when_mtop_is_gated(monkeypatch):
-    """The browser is the real answer to the gate — not the partial composite."""
-    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, None))
+def test_get_product_uses_the_browser_after_an_mtop_transport_failure(monkeypatch):
+    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, "transport failed"))
     monkeypatch.setattr(
         ac, "_get_product_via_browser", lambda pid: {"id": pid, "title": "full"}
     )
@@ -313,14 +312,14 @@ def test_get_product_uses_the_browser_when_mtop_is_gated(monkeypatch):
     assert rec["partial"] is False
 
 
-def test_get_product_falls_back_to_ssr_only_when_the_browser_also_fails(monkeypatch):
-    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, None))
+def test_get_product_falls_back_to_ssr_when_rich_transports_are_unavailable(monkeypatch):
+    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, "transport failed"))
     monkeypatch.setattr(ac, "_get_product_via_browser", lambda pid: None)
     monkeypatch.setattr(
         ac, "_get_product_via_ssr", lambda pid, note: {"id": pid, "note": note}
     )
     note = ac._get_product(PID)["note"]
-    assert "RGV587" in note
+    assert "transport failed" in note
     assert "browser transport could not retrieve it" in note
 
 
@@ -339,31 +338,23 @@ def test_get_product_reports_an_mtop_transport_outage_as_such(monkeypatch):
 
 
 def test_get_product_reports_a_blocked_browser_transport(monkeypatch):
-    """A TMD punish in the browser must name the block, not a vague failure."""
-    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, None))
-    monkeypatch.setattr(ac, "_get_product_via_ssr", lambda pid, note: {"id": pid, "note": note})
+    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, "transport failed"))
+    monkeypatch.setattr(ac, "_get_product_via_ssr", lambda *a: pytest.fail("retried a punish page"))
 
-    def blocked(pid):  # noqa: ANN001
+    def blocked(pid):
         raise ac.browser.BrowserBlocked("product page was redirected to a punish page")
 
     monkeypatch.setattr(ac, "_get_product_via_browser", blocked)
-    note = ac._get_product(PID)["note"]
-    assert "blocked as well" in note
-    assert "punish page" in note
+    with pytest.raises(ac.AliExpressError, match="blocked.*punish page"):
+        ac._get_product(PID)
 
 
-def test_get_product_still_tries_the_browser_during_mtop_cooldown(monkeypatch):
-    """Cooldown suppresses the cheap HTTP attempt, not the working transport."""
-    monkeypatch.setattr(
-        ac,
-        "_get_product_via_mtop",
-        lambda pid: pytest.fail("MTop must be skipped during cooldown"),
-    )
-    monkeypatch.setattr(
-        ac, "_get_product_via_browser", lambda pid: {"id": pid, "title": "full"}
-    )
+def test_get_product_skips_rich_transports_during_mtop_cooldown(monkeypatch):
+    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: pytest.fail("MTop cooldown"))
+    monkeypatch.setattr(ac, "_get_product_via_browser", lambda pid: pytest.fail("MTop cooldown"))
+    monkeypatch.setattr(ac, "_get_product_via_ssr", lambda pid, note: {"note": note})
     ac._mark_mtop_blocked()
-    assert ac._get_product(PID)["source"] == "browser"
+    assert "anti-bot gated recently" in ac._get_product(PID)["note"]
 
 
 def test_browser_path_returns_none_when_no_payload(monkeypatch):
@@ -448,11 +439,11 @@ def test_native_sdk_failure_cannot_masquerade_as_full_detail(monkeypatch, item_p
         def close(self):
             closed.append("context")
 
-    monkeypatch.setattr(transport, "_ensure", lambda: object())
+    monkeypatch.setattr(transport, "_ensure", lambda *_args: object())
     monkeypatch.setattr(transport, "_context", lambda _browser: Context())
     monkeypatch.setattr(transport, "BROWSER_ATTEMPTS", 1)
     monkeypatch.setattr(transport, "BROWSER_ENABLED", True)
-    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, None))
+    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, "transport failed"))
     monkeypatch.setattr(ac, "_search", lambda *a, **k: {"items": [SEARCH_HIT]})
     record = ac.get_product(PID)
     assert record["id"] == PID
@@ -527,32 +518,6 @@ def test_retry_after_parses_seconds_dates_and_absence():
     assert ac._retry_after_seconds(N()) is None
 
 
-def test_mtop_429_backs_off_with_retry_after_and_tries_the_next_api(monkeypatch):
-    calls: list[str] = []
-    sleeps: list[tuple] = []
-    monkeypatch.setattr(
-        ac, "_backoff_sleep", lambda attempt, retry_after=None: sleeps.append((attempt, retry_after))
-    )
-
-    def flaky(api, v, d):  # noqa: ANN001
-        calls.append(api)
-        if len(calls) == 1:
-            raise ac.AliExpressHTTPError(f"MTop {api}", 429, 7.0)
-        # An unusable (non-SUCCESS, non-block) answer: the loop ends and the
-        # last recorded transport failure is what comes back.
-        return {"ret": ["FAIL_SYS_TIMEOUT"]}
-
-    monkeypatch.setattr(ac, "_mtop_request", flaky)
-    record, failure = ac._get_product_via_mtop(PID)
-    assert record is None
-    # The retryable 429 fed the retry policy: backoff honored Retry-After,
-    # then the second API was still tried.
-    assert len(calls) == 2
-    assert sleeps == [(1, 7.0)]
-    # The final failure names the most recent answer (the second API's).
-    assert "FAIL_SYS_TIMEOUT" in failure
-
-
 def test_backoff_delay_computation_is_capped_and_honors_retry_after():
     assert ac._backoff_delay(1) == 2.0
     assert ac._backoff_delay(2) == 4.0
@@ -562,7 +527,7 @@ def test_backoff_delay_computation_is_capped_and_honors_retry_after():
     assert ac._backoff_delay(1, 90.0) == 30.0
 
 
-def test_last_mtop_retry_does_not_double_sleep_before_browser_fallback(monkeypatch):
+def test_product_lookup_does_not_retry_mtop_rate_limit(monkeypatch):
     sleeps: list[tuple] = []
     monkeypatch.setattr(
         ac, "_backoff_sleep", lambda attempt, retry_after=None: sleeps.append((attempt, retry_after))
@@ -576,8 +541,9 @@ def test_last_mtop_retry_does_not_double_sleep_before_browser_fallback(monkeypat
     monkeypatch.setattr(
         ac, "_get_product_via_ssr", lambda pid, note: {"id": pid, "note": note}
     )
-    ac._get_product(PID)
-    assert sleeps == [(1, 7.0), (1, None)]
+    with pytest.raises(ac.AliExpressHTTPError, match="HTTP 429"):
+        ac.get_product(PID)
+    assert sleeps == []
 
 
 def test_mtop_request_uses_json_accept_header(monkeypatch):
@@ -631,10 +597,9 @@ def test_mtop_non_retryable_status_stops_without_retry_or_backoff(monkeypatch):
         raise ac.AliExpressHTTPError(f"MTop {api}", 403)
 
     monkeypatch.setattr(ac, "_mtop_request", forbidden)
-    record, failure = ac._get_product_via_mtop(PID)
-    assert record is None
-    assert len(calls) == 1  # second API never tried
-    assert "HTTP 403" in failure
+    with pytest.raises(ac.AliExpressHTTPError, match="HTTP 403"):
+        ac._get_product_via_mtop(PID)
+    assert len(calls) == 1
 
 
 def test_mtop_connection_error_is_reported_as_a_reason(monkeypatch):
@@ -645,3 +610,84 @@ def test_mtop_connection_error_is_reported_as_a_reason(monkeypatch):
     record, failure = ac._get_product_via_mtop(PID)
     assert record is None
     assert "connection reset by peer" in failure
+
+
+def test_product_lookup_bounds_queue_wait(monkeypatch):
+    class BusyGate:
+        def acquire(self, *, timeout):
+            assert 0 < timeout <= 5
+            return False
+
+        def __enter__(self):
+            pytest.fail("product lookup waited without a queue deadline")
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(ac, "_gate", BusyGate())
+    with pytest.raises(ac.AliExpressError, match="busy"):
+        ac.get_product(PID)
+
+
+def test_product_lookup_returns_identity_immediately_when_search_is_rate_limited(monkeypatch):
+    class Session:
+        def get(self, url, **kwargs):
+            if "/item/" in url:
+                return FakeResponse(ITEM_PAGE)
+            response = FakeResponse("", 429)
+            response.headers = {"Retry-After": "120"}
+            return response
+
+    monkeypatch.setattr(ac, "_get_session", Session)
+    monkeypatch.setattr(ac, "_get_product_via_mtop", lambda pid: (None, None))
+    monkeypatch.setattr(ac, "_get_product_via_browser", lambda pid: pytest.fail("retried a challenge"))
+    monkeypatch.setattr(
+        ac.browser, "fetch_search_html", lambda url: pytest.fail("retried a rate limit")
+    )
+    result = ac.get_product(PID)
+    assert result["partial"] is True
+    assert result["search_status"] == "blocked"
+    assert result["price"] is None
+
+
+def test_mtop_budget_exhaustion_reserves_a_new_budget_for_identity(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now))
+    monkeypatch.setattr(ac, "_token", "fixture-token")
+    monkeypatch.setattr(ac, "_token_time", clock.now)
+    monkeypatch.setattr(ac, "_get_product_via_browser", lambda pid: None)
+    calls = []
+
+    class Session:
+        def get(self, url, *, timeout, **kwargs):
+            calls.append(url)
+            if "/h5/" in url:
+                assert timeout == ac._MTOP_BUDGET_S
+                clock.now += timeout
+                raise TimeoutError("MTop stalled")
+            assert "/item/" in url
+            assert timeout == ac._IDENTITY_BUDGET_S
+            return FakeResponse(ITEM_PAGE)
+
+    monkeypatch.setattr(ac, "_get_session", Session)
+    monkeypatch.setattr(ac, "_search", lambda *args, **kwargs: {"items": []})
+    result = ac.get_product(PID)
+
+    assert len(calls) == 2
+    assert result["partial"] is True
+    assert "timed out" in result["detail_note"]
+
+
+def test_mtop_retry_after_keeps_public_identity(item_page, monkeypatch):
+    def unavailable(*args):
+        raise ac.AliExpressHTTPError("MTop", 503, retry_after=120)
+
+    monkeypatch.setattr(ac, "_mtop_request", unavailable)
+    monkeypatch.setattr(ac, "_get_product_via_browser", lambda pid: pytest.fail("retried MTop"))
+    monkeypatch.setattr(ac, "_search", lambda *args, **kwargs: {"items": []})
+    result = ac.get_product(PID)
+
+    assert result["partial"] is True
+    assert "HTTP 503" in result["detail_note"]
