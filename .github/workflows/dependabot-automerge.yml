@@ -38,7 +38,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          number=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          # --head matches the branch name alone, so a fork could share it.
+          number=$(gh pr list --head "$BRANCH" --base main --state open --json number,headRefOid,isCrossRepository \
+            --jq '[.[] | select((.isCrossRepository | not) and .headRefOid == env.HEAD_SHA)][0].number // empty')
           echo "number=$number" >> "$GITHUB_OUTPUT"
           if [ -n "$number" ] && gh api "repos/$GH_REPO/pulls/$number/files" --paginate --jq '.[].filename' | grep '^\.github/workflows/' > /dev/null; then
             echo "workflows=write" >> "$GITHUB_OUTPUT"
