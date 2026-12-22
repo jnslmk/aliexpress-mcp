@@ -31,7 +31,7 @@ jobs:
       # installation token from the app's non-expiring key, so there is no
       # long-lived credential to expire — the RELEASE_PAT that did so on
       # 2026-11 is gone.
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -39,7 +39,7 @@ jobs:
           permission-contents: write
           permission-issues: write
           permission-pull-requests: write
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
