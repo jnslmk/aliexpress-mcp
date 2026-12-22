@@ -1,0 +1,65 @@
+# Squash-merges a Dependabot PR once the build workflow has passed on it.
+#
+# workflow_run executes this file from main, never from the PR, so it may read
+# the app key. The merge uses the app token because a GITHUB_TOKEN merge starts
+# no run on main, and the new image would never be published.
+#
+# PRs that edit workflow files (action updates) also need the app to hold the
+# "Workflows: write" permission.
+name: dependabot-automerge
+
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    # `actor` is whoever pushed the head, so a commit pushed by anyone else onto
+    # a Dependabot branch is left for a person.
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.actor.login == 'dependabot[bot]'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # --head matches the branch name alone, so a fork could share it.
+          number=$(gh pr list --head "$BRANCH" --base main --state open --json number,headRefOid,isCrossRepository \
+            --jq '[.[] | select((.isCrossRepository | not) and .headRefOid == env.HEAD_SHA)][0].number // empty')
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          if [ -n "$number" ] && gh api "repos/$GH_REPO/pulls/$number/files" --paginate --jq '.[].filename' | grep '^\.github/workflows/' > /dev/null; then
+            echo "workflows=write" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        id: app-token
+        if: steps.pr.outputs.number
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          # Empty, and so not requested, unless the PR edits a workflow.
+          permission-workflows: ${{ steps.pr.outputs.workflows }}
+
+      - name: Merge
+        if: steps.pr.outputs.number
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: gh pr merge "$NUMBER" --squash --match-head-commit "$HEAD_SHA"

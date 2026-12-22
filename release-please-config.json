@@ -6,7 +6,12 @@
       "package-name": "aliexpress-mcp",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
-        "aliexpress_mcp/server.py"
+        "aliexpress_mcp/server.py",
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='aliexpress-mcp')].version"
+        }
       ],
       "last-release-sha": "a33b9a38f04cc43ccc4eb4344f6c7470a20b8e92",
       "include-component-in-tag": false

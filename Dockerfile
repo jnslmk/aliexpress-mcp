@@ -1,3 +1,5 @@
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
+
 FROM python:3.12-slim-bookworm AS obscura
 
 # Official v0.2.6 render-enabled stealth release (commit 8534b401898ed17b62f69bdc3d5eb186bffb0d60).
@@ -31,9 +33,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 COPY --from=obscura /opt/obscura /opt/obscura
 
-COPY pyproject.toml README.md ./
+# Dependencies come from uv.lock, with hashes; --locked fails the build if the
+# lock no longer matches pyproject.toml.
+COPY pyproject.toml uv.lock ./
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv export --locked --no-dev --no-emit-project --no-cache -o /tmp/requirements.txt \
+    && pip install --require-hashes -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
+COPY README.md ./
 COPY aliexpress_mcp ./aliexpress_mcp
-RUN pip install .
+RUN pip install --no-deps . && pip check
 
 RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin mcp
 USER mcp
