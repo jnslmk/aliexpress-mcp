@@ -6,6 +6,14 @@
 * Use AliExpress's native MTop SDK JSON transport with observed request parameters, provider-owned signing/token refresh, market-header forwarding and a shared navigation/request deadline.
 * Reap the owned Obscura process group promptly on CLI SIGTERM (HTTP or stdio), before waiting for blocked browser work; scope and restore the CLI signal handler.
 
+## [0.4.1](https://github.com/jnslmk/aliexpress-mcp/compare/v0.4.0...v0.4.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **build:** lock dependencies and test before publishing ([#8](https://github.com/jnslmk/aliexpress-mcp/issues/8)) ([3b38d8d](https://github.com/jnslmk/aliexpress-mcp/commit/3b38d8d79828c945b374220f07ce14d1f6d41577))
+* **product:** bound listing detail lookups ([#6](https://github.com/jnslmk/aliexpress-mcp/issues/6)) ([7879baf](https://github.com/jnslmk/aliexpress-mcp/commit/7879baf0e2111b6dec8dc7678528bb6a3af53c11))
+
 ## [0.4.0](https://github.com/jnslmk/aliexpress-mcp/compare/v0.3.3...v0.4.0) (2026-11-12)
 
 
